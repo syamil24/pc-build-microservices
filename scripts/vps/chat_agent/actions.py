@@ -119,6 +119,18 @@ def _maybe_record(processes, actions, detail):
     return detail + f"\nHealth is back. Stored a skill for {signal}."
 
 
+def replay_skill(skill):
+    """Run a saved restart or heap fix again. Returns whether every touched process is healthy afterwards."""
+    actions = skill.get("actions") or []
+    try:
+        processes = [process for action in actions for process in resolve(action.get("service") or "")]
+    except KeyError as exc:
+        return False, f"The saved fix names an unknown process {exc}."
+    code, output = _apply(actions)
+    healthy = code == 0 and bool(processes) and all(health_up(port_of(process)) for process in processes)
+    return healthy, output[-1500:]
+
+
 def operate_service(name: str, op: str, key: str = "", value: str = "", mb: int = 0) -> str:
     """Restart, stop, resize, read logs, smoke-test, roll back, or set one application.yml key for a named service.
 

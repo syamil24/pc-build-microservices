@@ -13,6 +13,12 @@ on_err() {
 }
 trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
 
+# monitor.sh holds service checks while this marker is fresh.
+HEAL="${HOME}/.apex-heal"
+mkdir -p "${HEAL}"
+date +%s > "${HEAL}/deploying"
+trap 'rm -f "${HEAL}/deploying"' EXIT
+
 if [[ ! -f "${ROOT}/.env" ]]; then
   vps_log "ERROR: ${ROOT}/.env is missing. Copy .env.example and set the passwords on this machine."
   exit 1
