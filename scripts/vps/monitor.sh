@@ -91,6 +91,9 @@ log_signal() {
 open_incident() {
   local signal="$1"
   local key id report
+  if [[ -f "${HEAL}/open.json" ]] && node -e 'const fs=require("fs"); let s=""; try { s=JSON.parse(fs.readFileSync(process.argv[1],"utf8")).status||"" } catch (e) {} process.exit(s==="running"||s==="awaiting_approval"?0:1)' "${HEAL}/open.json"; then
+    return 0
+  fi
   key="$(printf '%s' "${signal}" | sha256sum | awk '{print $1}')"
   if [[ -f "${HEAL}/cooldown/${key}" ]]; then
     local then now
@@ -104,7 +107,7 @@ open_incident() {
   date +%s > "${HEAL}/cooldown/${key}"
   id="$(date +%Y%m%d%H%M%S)"
   report="$(health_report)"
-  node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({id:process.argv[2], signal:process.argv[3], report:process.argv[4], service:""}))' \
+  node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({id:process.argv[2], signal:process.argv[3], report:process.argv[4], service:"", status:"open"}))' \
     "${HEAL}/open.json" "${id}" "${signal}" "${report}"
   vps_log "Incident ${id}: ${signal}"
 }
