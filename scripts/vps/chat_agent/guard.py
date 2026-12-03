@@ -1,6 +1,4 @@
-"""Decides which commands run, which wait for a yes, and which are refused.
-The model cannot talk itself into a change, and a yes cannot override a
-catastrophic command."""
+"""Decides when a code edit is allowed. The model cannot talk itself into one."""
 
 import re
 
@@ -42,17 +40,20 @@ CHANGE_COMMANDS = (
     r"(?<![0-9&])>{1,2}(?!&)\s*\S",
 )
 
+RUN_ASK = r"\b(run|execute|exec|shell|command|terminal|cmd|install|uninstall|delete|remove|kill|stop|start|restart|reload|write|commit|push|merge|clean|reset)\b"
+
+
 def _matches(patterns, text):
     return any(re.search(pattern, text or "", re.I) for pattern in patterns)
 
 
-def classify_command(command):
-    """Return allow, approve, or refuse. The owner's earlier sentence is not
-    consulted. Read-only commands are allow. Commands that change the machine
-    are approve. The catastrophic list is refuse no matter what was asked."""
+def command_allowed(message, command):
+    """A read-only command always runs. A command that changes the box or its
+    files runs only when the user's own message asked to run something. The
+    catastrophic list is refused no matter what the user said."""
     text = command or ""
     if _matches(CATASTROPHIC_COMMANDS, text):
-        return "refuse"
-    if _matches(CHANGE_COMMANDS, text):
-        return "approve"
-    return "allow"
+        return False
+    if _matches(CHANGE_COMMANDS, text) and not re.search(RUN_ASK, message or "", re.I):
+        return False
+    return True

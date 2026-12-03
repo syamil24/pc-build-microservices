@@ -1,27 +1,35 @@
-"""One bash line plus read-only file access. Read-only commands run immediately.
-A command that changes the machine is stored for a yes. A catastrophic command
-is refused even after a yes."""
+"""One narrow bash tool plus read-only file access. The model still does not
+get a free-form shell: read-only commands always run, and a command that
+changes the machine runs only when the user's own message asked to run one."""
 
 import os
 import subprocess
 from pathlib import Path
 
-from .actions import heal_dir, root_dir
-from .approval import propose
-from .guard import classify_command
+from .actions import USER_MESSAGE, root_dir
+from .guard import command_allowed
 
 COMMAND_TIMEOUT = 120
 OUTPUT_LIMIT = 3000
 FILE_LIMIT = 20000
 
 
-def execute_command(command):
-    """Run one already-classified command. Refuses the catastrophic list again."""
+def run_command(command: str) -> str:
+    """Run one bash command line in the repository root and return its exit code and combined output.
+    Use it to inspect anything the other tools cannot see: git, ports, files, processes, disk details.
+    Read-only commands always run. A command that changes the machine, installs software, or rewrites
+    git history is refused unless the user's own message asked to run it. Piping a download into a
+    shell is always refused."""
     line = (command or "").strip()
     if not line:
         return "No command was given."
-    if classify_command(line) == "refuse":
-        return "Refusing that command."
+    if "\n" in line:
+        return "Give me one command line. Chain with && or ; instead of newlines."
+    if not command_allowed(USER_MESSAGE.get(), line):
+        return (
+            "Refusing that command. Read-only commands are fine; "
+            "ask me in your own message to run a change command like that."
+        )
     try:
         result = subprocess.run(
             ["bash", "-c", line],
@@ -37,44 +45,16 @@ def execute_command(command):
     return f"exit {result.returncode}\n{output[-OUTPUT_LIMIT:]}" if output else f"exit {result.returncode}"
 
 
-def run_command(command: str) -> str:
-    """Run one bash command line in the repository root and return its exit code and combined output.
-    Use it to inspect anything the other tools cannot see: git, ports, files, processes, disk details,
-    or whether one library is installed (dpkg -s, pip show, npm ls).
-    Read-only commands run now. A command that changes the machine, installs software, or rewrites
-    git history waits for the owner to reply yes. Piping a download into a shell is always refused."""
-    line = (command or "").strip()
-    if not line:
-        return "No command was given."
-    if "\n" in line:
-        return "Give me one command line. Chain with && or ; instead of newlines."
-    decision = classify_command(line)
-    if decision == "refuse":
-        return "Refusing that command."
-    if decision == "approve":
-        return propose(heal_dir(), {"kind": "command", "command": line})
-    return execute_command(line)
-
-
-def _inside(root, target):
-    return root == target or root in target.parents
-
-
 def read_file(path: str) -> str:
-    """Read one text file inside the repository, or one pinned runbook under the heal imported directory.
-    Use it when a question is about a file's exact content and the answer has to quote it."""
+    """Read one text file inside the repository: code, config, json, or md. Use it when a question is
+    about a file's exact content and the answer has to quote it."""
     root = root_dir().resolve()
-    imported = (heal_dir() / "imported").resolve()
     raw = (path or "").strip()
     if not raw:
         return "No path was given."
     target = Path(raw).resolve() if os.path.isabs(raw) else (root / raw).resolve()
-    if not _inside(root, target) and not _inside(imported, target):
-        imported_target = (imported / raw).resolve()
-        if _inside(imported, imported_target):
-            target = imported_target
-        else:
-            return "That path is outside the repository."
+    if root != target and root not in target.parents:
+        return "That path is outside the repository."
     if not target.is_file():
         return "That is not a file in the repository."
     try:

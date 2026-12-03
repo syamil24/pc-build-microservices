@@ -1,4 +1,4 @@
-"""LangGraph chat agent. The model sees the six tools wired in build_agent."""
+"""LangGraph chat agent. The model only sees the four tools below."""
 
 import os
 import sqlite3
@@ -8,27 +8,24 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from .actions import USER_MESSAGE, emergency_fix, heal_dir, operate_service, root_dir
-from .catalog import architecture_brief
 from .history import window
 from .observe import observe_host, observe_service
 from .shell import read_file, run_command
 
-SYSTEM = f"""You are texting on Telegram as the person who watches this Apex Build VPS.
-Reply in casual plain text, a few sentences.
+SYSTEM = """You are texting on Telegram as the person who watches this Apex Build VPS.
+Reply in casual plain text, a few sentences. Money in this shop is integer cents.
+Bounded contexts stay separate: do not invent a call from one service into another's database.
 Call a tool before you state a live number. Do not claim a restart, a config change, or a pull request until the tool returns.
-observe_host reads the machine: OS, CPU, load, RAM, disks, directory sizes, runtime versions, listening ports, and Java processes.
-observe_service reads one shop service, and payment means the three payment jars.
-operate_service restarts, stops, resizes, reads logs, or smoke-tests a shop jar immediately. config, rollback, and a stop or restart of postgres, kafka, keycloak, or redis wait until the owner replies yes.
-emergency_fix asks before it edits Java. It does not edit until the tool says the owner approved it.
-run_command runs one bash line in the repository root. Read-only commands run now, including a check for one installed library. A command that changes the machine waits for yes. Piping a download into a shell is refused.
-read_file reads one repository file, or one pinned runbook under the heal imported directory.
-{architecture_brief()}
+observe_host reads the machine. observe_service reads one shop service, and payment means the three payment jars.
+operate_service restarts or changes only the named jars. emergency_fix edits Java and opens a heal pull request, and only when the user asked for a code change, a pull request, or an emergency.
+run_command runs one bash line in the repository root for anything the named tools cannot see: git, ports, files, processes. It refuses a command that changes the machine unless the user's own message asked to run it, and it never pipes a download into a shell.
+read_file reads one repository file when a question needs its exact content.
 Answer questions outside this shop from your own knowledge when no live number is involved, and say it is your own reading when the shop has no data for it. If a tool cannot see it, say you cannot see it from here.
 """
 
 
 def observe_host_tool() -> str:
-    """Read OS, CPU, load, RAM, disks, directory sizes, runtime versions, listening ports, and Java process CPU and RSS. This is not a shell."""
+    """Read CPU, load, RAM, disk, and the CPU and RSS of each Java process. This is not a shell."""
     return observe_host(root_dir())
 
 

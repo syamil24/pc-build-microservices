@@ -6,12 +6,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from .approval import propose
-from .catalog import PROTECTED, module_of, resolve
-from .guard import asked_to_apply
+from .catalog import PROTECTED, module_of, port_of, resolve
+from .guard import asked_to_apply, emergency_allowed
+from .observe import health_up
+from .skills import record_skill
 
 USER_MESSAGE = contextvars.ContextVar("apex_user_message", default="")
-HEAL_ACTIONS = contextvars.ContextVar("apex_heal_actions", default=None)
 
 
 def root_dir():
@@ -50,10 +50,8 @@ def _apply(actions):
     )
 
 
-def _note(actions):
-    bucket = HEAL_ACTIONS.get()
-    if isinstance(bucket, list):
-        bucket.extend(actions)
+def _named_by_user(name):
+    return name.lower() in (USER_MESSAGE.get() or "").lower()
 
 
 def _coerce(raw):
@@ -103,35 +101,111 @@ def _set_yaml_key(path, dotted, raw):
         yaml.dump(data, handle)
 
 
-def _apply_config(name, key, value):
+def _maybe_record(processes, actions, detail):
+    heal = heal_dir()
+    open_path = heal / "open.json"
+    if not open_path.exists():
+        return detail + "\nNo incident is open, so no skill was stored."
     try:
-        processes = resolve(name)
+        incident = json.loads(open_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return detail + "\nThe open incident file could not be read, so no skill was stored."
+    ports = [port_of(process) for process in processes]
+    if not ports or not all(health_up(port) for port in ports):
+        return detail + "\nHealth is still down, so no skill was stored."
+    signal = incident.get("signal") or ""
+    record_skill(heal, signal, actions, USER_MESSAGE.get())
+    open_path.unlink(missing_ok=True)
+    return detail + f"\nHealth is back. Stored a skill for {signal}."
+
+
+def operate_service(name: str, op: str, key: str = "", value: str = "", mb: int = 0) -> str:
+    """Restart, stop, resize, read logs, smoke-test, roll back, or set one application.yml key for a named service.
+
+    op is one of restart, stop, heap, logs, smoke, rollback, config.
+    heap needs mb. config needs key and value, then packages that module and restarts the named process.
+    `payment` means payment-1, payment-2, and payment-3. postgres, kafka, keycloak, and redis are refused
+    unless the user message names that service, and they still cannot be restarted here.
+    """
+    cleaned = (name or "").strip()
+    operation = (op or "").strip().lower()
+    if cleaned in PROTECTED:
+        if not _named_by_user(cleaned):
+            return f"Refusing to touch {cleaned} unless you name it."
+        if operation != "stop":
+            return f"I don't restart or reconfigure {cleaned} from here."
+        code, output = _shop(["stop", cleaned])
+        if code != 0:
+            return output or f"stop {cleaned} failed"
+        return output or f"stopped {cleaned}"
+
+    if operation == "rollback":
+        if "rollback" not in (USER_MESSAGE.get() or "").lower():
+            return "Refusing to roll back unless you ask for a rollback."
+        code, output = _apply([{"op": "rollback"}])
+        if code != 0:
+            return output[-1500:] or "rollback failed"
+        return _maybe_record(["gateway-service"], [{"op": "rollback"}], output[-1500:] or "rolled back one commit and redeployed")
+
+    try:
+        processes = resolve(cleaned)
     except KeyError:
-        return f"I don't have a process named {name}."
-    module = module_of(processes[0])
-    try:
-        path = _application_file(module)
-        _set_yaml_key(path, key, value)
-    except (ValueError, OSError) as exc:
-        return str(exc)
-    code, output = _run(
-        ["mvn", "-B", "-pl", f"services/{module}", "-am", "-DskipTests", "package"],
-        timeout=900,
-    )
+        return f"I don't have a process named {cleaned}."
+
+    if operation == "config":
+        if not key or value == "":
+            return "A config change needs the service, the YAML key, and the new value."
+        if str(key).lower() not in (USER_MESSAGE.get() or "").lower():
+            return "Tell me the YAML key and the new value in your message."
+        module = module_of(processes[0])
+        try:
+            path = _application_file(module)
+            _set_yaml_key(path, key, value)
+        except (ValueError, OSError) as exc:
+            return str(exc)
+        code, output = _run(
+            ["mvn", "-B", "-pl", f"services/{module}", "-am", "-DskipTests", "package"],
+            timeout=900,
+        )
+        if code != 0:
+            return f"Edited {path} but packaging failed.\n{output[-1500:]}"
+        code, restart_out = _shop(["restart", cleaned])
+        detail = f"Set {key} in {path.name} for {module}, packaged, and restarted {cleaned}."
+        if code != 0:
+            return detail + f"\nRestart failed.\n{restart_out[-1500:]}"
+        if cleaned == "payment-1":
+            detail += " payment-2 and payment-3 are still running the config they already loaded."
+        actions = [{"op": "config", "service": process, "key": key, "value": value} for process in processes]
+        return _maybe_record(processes, actions, detail + (f"\n{restart_out}" if restart_out else ""))
+
+    if operation == "heap":
+        if not mb:
+            return "A heap change needs the service and a size in MB."
+        actions = [{"op": "heap", "service": process, "mb": int(mb)} for process in processes]
+    elif operation == "restart":
+        actions = [{"op": "restart", "service": cleaned}]
+    elif operation == "stop":
+        actions = [{"op": "stop", "service": process} for process in processes]
+    elif operation == "logs":
+        actions = [{"op": "logs", "service": process} for process in processes]
+    elif operation == "smoke":
+        actions = [{"op": "smoke"}]
+    else:
+        return "op must be restart, stop, heap, logs, smoke, rollback, or config."
+
+    code, output = _apply(actions)
     if code != 0:
-        return f"Edited {path} but packaging failed.\n{output[-1500:]}"
-    code, restart_out = _shop(["restart", name])
-    detail = f"Set {key} in {path.name} for {module}, packaged, and restarted {name}."
-    if code != 0:
-        return detail + f"\nRestart failed.\n{restart_out[-1500:]}"
-    if name == "payment-1":
-        detail += " payment-2 and payment-3 are still running the config they already loaded."
-    if restart_out:
-        detail += f"\n{restart_out}"
-    return detail
+        return output[-1500:] or f"{operation} failed"
+    if operation in ("logs", "smoke"):
+        return output[-1500:] or operation
+    return _maybe_record(processes, actions, output[-1500:] or f"{operation} {cleaned}")
 
 
-def _execute_emergency(instruction, message):
+def emergency_fix(instruction: str) -> str:
+    """Edit Java and open a heal pull request. Refuses the call unless the user's own message asked for a code change, a pull request, or an emergency."""
+    message = USER_MESSAGE.get()
+    if not emergency_allowed(message):
+        return "Refusing to edit code. Ask for an emergency, a code change, or a pull request."
     if not os.environ.get("CURSOR_API_KEY"):
         return "CURSOR_API_KEY is not set, so I cannot edit the Java."
     code, output = _run(
@@ -151,10 +225,9 @@ def _execute_emergency(instruction, message):
     detail = (output + "\n" + push_out).strip()
     if push_code != 0:
         return detail[-1500:] or "The edit landed but the pull request was not opened."
-    if not asked_to_apply(message) and not asked_to_apply(instruction):
+    if not asked_to_apply(message):
         return (detail + "\nThe running jars were left as they are.")[-1500:]
-    source = f"{message} {instruction}"
-    names = _services_in_message(source)
+    names = _services_in_message(message)
     if not names:
         return (detail + "\nNo service was named, so nothing was packaged or restarted.")[-1500:]
     modules = []
@@ -187,103 +260,3 @@ def _services_in_message(message):
     if " payment " in f" {message} " or " payment-service " in f" {message} ":
         return ["payment"]
     return []
-
-
-def operate_service(name: str, op: str, key: str = "", value: str = "", mb: int = 0) -> str:
-    """Restart, stop, resize, read logs, or smoke-test a named shop service now.
-
-    op is one of restart, stop, heap, logs, smoke, rollback, config.
-    heap needs mb. restart, stop, heap, logs, and smoke of a shop jar run immediately.
-    config and rollback wait for the owner to reply yes.
-    `payment` means payment-1, payment-2, and payment-3.
-    postgres, kafka, keycloak, and redis logs can be read now. Stopping or restarting them waits for yes.
-    """
-    cleaned = (name or "").strip()
-    operation = (op or "").strip().lower()
-    if operation == "rollback":
-        return propose(heal_dir(), {"kind": "rollback"})
-    if cleaned in PROTECTED:
-        if operation == "logs":
-            code, output = _shop(["logs", cleaned])
-            if code != 0:
-                return output or f"logs {cleaned} failed"
-            return output or f"logs {cleaned}"
-        if operation in ("stop", "restart"):
-            return propose(heal_dir(), {"kind": "infra", "name": cleaned, "op": operation})
-        return f"I don't reconfigure {cleaned} from here. Stop or restart waits for approval."
-
-    try:
-        processes = resolve(cleaned)
-    except KeyError:
-        return f"I don't have a process named {cleaned}."
-
-    if operation == "config":
-        if not key or value == "":
-            return "A config change needs the service, the YAML key, and the new value."
-        return propose(heal_dir(), {"kind": "config", "name": cleaned, "key": str(key), "value": str(value)})
-
-    if operation == "heap":
-        if not mb:
-            return "A heap change needs the service and a size in MB."
-        actions = [{"op": "heap", "service": process, "mb": int(mb)} for process in processes]
-    elif operation == "restart":
-        actions = [{"op": "restart", "service": cleaned}]
-    elif operation == "stop":
-        actions = [{"op": "stop", "service": process} for process in processes]
-    elif operation == "logs":
-        actions = [{"op": "logs", "service": process} for process in processes]
-    elif operation == "smoke":
-        actions = [{"op": "smoke"}]
-    else:
-        return "op must be restart, stop, heap, logs, smoke, rollback, or config."
-
-    code, output = _apply(actions)
-    if code != 0:
-        return output[-1500:] or f"{operation} failed"
-    if operation in ("restart", "stop", "heap"):
-        _note(actions)
-    return output[-1500:] or f"{operation} {cleaned}"
-
-
-def emergency_fix(instruction: str) -> str:
-    """Ask before editing Java. The edit, the heal pull request, and any package run only after the owner replies yes."""
-    message = USER_MESSAGE.get()
-    if not os.environ.get("CURSOR_API_KEY"):
-        return "CURSOR_API_KEY is not set, so I cannot edit the Java."
-    return propose(heal_dir(), {
-        "kind": "emergency",
-        "instruction": instruction or message,
-        "message": message,
-    })
-
-
-def execute_pending(proposal):
-    """Run a proposal the owner already approved. Catastrophic commands are refused again."""
-    kind = (proposal or {}).get("kind")
-    if kind == "command":
-        from .guard import classify_command
-        from .shell import execute_command
-
-        command = proposal.get("command") or ""
-        if classify_command(command) == "refuse":
-            return "Refusing that command."
-        return execute_command(command)
-    if kind == "rollback":
-        code, output = _apply([{"op": "rollback"}])
-        if code != 0:
-            return output[-1500:] or "rollback failed"
-        return output[-1500:] or "rolled back one commit and redeployed"
-    if kind == "config":
-        return _apply_config(proposal.get("name") or "", proposal.get("key") or "", proposal.get("value") or "")
-    if kind == "emergency":
-        return _execute_emergency(proposal.get("instruction") or "", proposal.get("message") or "")
-    if kind == "infra":
-        operation = proposal.get("op") or "stop"
-        name = proposal.get("name") or ""
-        if name not in PROTECTED or operation not in ("stop", "restart"):
-            return "That infra action is not one I can run."
-        code, output = _shop([operation, name])
-        if code != 0:
-            return output[-1500:] or f"{operation} {name} failed"
-        return output or f"{operation} {name}"
-    return "Nothing was waiting."

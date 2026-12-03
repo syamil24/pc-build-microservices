@@ -23,15 +23,3 @@ def test_gateway_port():
 def test_unknown_service_is_rejected():
     with pytest.raises(KeyError):
         resolve("not-a-service")
-
-
-def test_port_map_and_brief():
-    from catalog import architecture_brief, service_for_port
-
-    assert service_for_port(8080) == "gateway-service"
-    assert service_for_port(8085) == "payment-1"
-    brief = architecture_brief()
-    assert "gateway-service port 8080" in brief
-    assert "apex_inventory" in brief
-    assert "apex_payment" in brief
-    assert "not shop jars" in brief

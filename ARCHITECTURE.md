@@ -1,181 +1,160 @@
-# Architecture
+# Apex Build architecture
 
-The full write-up is [ARCHITECTURE.md](../ARCHITECTURE.md) at the repo root. The map below is the short version.
+Apex Build is a PC-builder shop. The browser talks to one gateway. Each business area is its own Spring Boot service with its own PostgreSQL database. Services call each other over HTTP through Eureka, and they tell each other about facts that already happened over Kafka.
 
-Apex Build is a PC-builder shop. The browser talks only to the gateway. Each bounded context has its own PostgreSQL database, and services talk over HTTP or Kafka.
+Java 21, Spring Boot 3.5, Spring Cloud 2025. Prices are Malaysian ringgit stored as integer cents (`priceCents`). A service never reads another service's database.
 
-```mermaid
-flowchart LR
-  web[Webapp] --> gw[Gateway]
-  gw --> auth[Auth]
-  gw --> user[User]
-  gw --> inv[Inventory]
-  gw --> order[Order]
-  gw --> pay[Payment]
-  gw --> ship[Shipping]
-  gw --> disc[Discovery]
-  gw --> report[Report]
-  order --> inv
-  order --> user
-  order --> pay
-  inv --> cache[Cache service]
-  auth --> user
-  pay --> chip[CHIP or demo till]
-  auth --> kafka[Kafka]
-  pay --> kafka
-  ship --> kafka
-  kafka --> user
-  kafka --> order
-  kafka --> ship
-  kafka --> report
-  report --> order
-  cache --> redis[(Redis)]
-  disc --> eureka[Eureka registry]
-  auth --> pg[(Postgres schemas)]
+## Shape
+
+```text
+browser (Vite, :5173)
+    |
+    |  /api
+    v
+gateway (:8080) ---- strips inbound X-Internal-Token, checks the bearer token
+    |
+    +-- auth (:8081)            apex_auth
+    +-- user (:8082)            apex_user
+    +-- inventory (:8083)       apex_inventory     catalog, stock, reservations
+    +-- order (:8084)           apex_order         cart and orders
+    +-- payment (:8085)         apex_payment       also :8185 and :8285
+    +-- shipping (:8086)        apex_shipping
+    +-- report (:8088)          apex_report
+    +-- discovery / Eureka (:8761)
+
+not on the public gateway:
+    cache (:8087)  -->  Redis
+    Keycloak (:8180)  realm apex, public client apex-web
+    MinIO (:9000)     product image files
+    Kafka (:9092)     four shop topics
 ```
+
+The Vite dev server proxies `/api` to the gateway. The gateway routes by path and load-balances with the Eureka name (`lb://inventory-service`). Live ops is the exception: `/api/platform/**` is forwarded to the discovery process on port 8761.
+
+Shared types, topic names, and JWT parsing live in `apex-common`. Servlet security, the internal-token filter, outbound HTTP, Kafka publishing, and the access log live in `apex-web`. The gateway depends on `apex-common` only. A service does not depend on another service's jar.
+
+Inside a service the packages are `config`, `domain`, `repo`, `service`, `web`, `client`, and `messaging`. Schema changes are Flyway files in that service. Hibernate validates the schema and does not create tables.
 
 ## Services
 
-| Service | Port | Database | Responsibility |
-| --- | --- | --- | --- |
-| gateway-service | 8080 | none | Spring Cloud Gateway, Keycloak JWT check, CORS, load balance |
-| discovery-service | 8761 | none | Eureka plus a poller for health, CPU, heap, and disk |
-| auth-service | 8081 | apex_auth | Accounts. The shop signs in through Keycloak; this service still accepts its own password tokens |
-| user-service | 8082 | apex_user | Profile and addresses |
-| inventory-service | 8083 | apex_inventory | Catalog, PC compatibility, stock reservations. Image files live in MinIO; the row stores `image_url` |
-| order-service | 8084 | apex_order | Cart and checkout saga |
-| payment-service | 8085, 8185, 8285 | apex_payment | CHIP Collect, or the demo till |
-| shipping-service | 8086 | apex_shipping | Emulated courier |
-| cache-service | 8087 | Redis | The only process that talks to Redis |
-| report-service | 8088 | apex_report | Jasper sales PDFs from its own sales facts |
+| Service | Port | Database | Owns |
+|---|---|---|---|
+| gateway | 8080 | none | Routing, CORS, authentication, the arrival trace |
+| auth | 8081 | `apex_auth` | Local accounts, refresh tokens, the link to Keycloak |
+| user | 8082 | `apex_user` | Profile and delivery addresses |
+| inventory | 8083 | `apex_inventory` | Categories, products, compatibility quotes, stock reservations |
+| order | 8084 | `apex_order` | Cart, checkout, order status |
+| payment | 8085, 8185, 8285 | `apex_payment` | The charge, demo till or CHIP |
+| shipping | 8086 | `apex_shipping` | The emulated courier |
+| cache | 8087 | Redis | The only process that speaks to Redis |
+| report | 8088 | `apex_report` | Sales facts and the Jasper PDF |
+| discovery | 8761 | none | Eureka and the live-ops snapshot |
 
-The gateway route `lb://payment-service` spreads calls across the three payment instances. Each response carries `X-Service-Instance`.
+`run-all` starts three payment JVMs from the same jar so the gateway can balance charges. They share `apex_payment`. Every other service is one process.
 
-## Checkout saga
+## A request
 
-1. The order service re-quotes the cart with inventory. Incompatible builds are rejected.
-2. It creates an order, then reserves stock.
-3. It asks payment for a checkout URL.
-4. If that call fails, it releases the stock and cancels the order.
-5. A paid CHIP callback, or the demo confirm button, publishes `apex.payment.succeeded`.
-6. Order marks the order paid and confirms the reservation. Shipping opens a tracking number.
-7. A scheduler moves the shipment `CREATED → PICKED → PACKED → SHIPPED → IN_TRANSIT → OUT_FOR_DELIVERY → DELIVERED`.
-8. Delivery publishes `apex.shipping.updated`, and the order becomes `FULFILLED`.
+1. The shop sends `Authorization: Bearer …` to the gateway.
+2. The gateway removes any `X-Internal-Token` the browser sent. That header is only for service-to-service calls.
+3. Public reads (catalog, the builder quote, register, login, refresh, the CHIP callback) continue without a token. Everything else needs a valid token. `/api/platform`, `/api/reports`, and `/api/catalog/admin` also require the `ADMIN` role.
+4. The gateway opens one trace and forwards the call. The service that handles it continues that same trace id and writes its own span id.
+5. When one service calls another it uses `http://<eureka-name>` through `RemoteClients`, which adds `X-Internal-Token` and runs the call inside a Resilience4j circuit breaker. A 4xx from the other service is returned as that service's error. A 5xx or a timeout counts toward the breaker.
 
-`apex.payment.failed` releases stock.
+The breaker names are `inventory`, `payment`, `user`, `cache`, `shipping`, and `chip`. Cache reads are written so a catalog page still works when Redis is down.
 
-## CHIP
+## Sign-in
 
-Live mode calls `POST https://gate.chip-in.asia/api/v1/purchases/` with `Authorization: Bearer $CHIP_SECRET_KEY`. Prices are minor units (cents). The callback checks the `X-Signature` header: base64 RSA PKCS#1 v1.5 over the raw body, SHA-256, using `CHIP_PUBLIC_KEY`. CHIP rejects callback URLs that include an explicit port, so `CHIP_SUCCESS_CALLBACK` must be public `https` on 443. Redirect URLs may use `localhost`.
+The shop signs in with Keycloak, realm `apex`, public client `apex-web`, authorization code and PKCE. Realm roles are `CUSTOMER` and `ADMIN`. The access token is an RSA JWT. `JwtService` loads the realm keys from Keycloak and reads `apex_user_id`, falling back to the Keycloak subject.
 
-`CHIP_MODE=demo` (the default) never calls CHIP. The shop shows `/pay/demo/{paymentId}`.
+`GET /api/auth/me` upserts that id into `apex_auth.users`. Registration also publishes `apex.user.registered`. The user service creates the profile from that event, and auth tries the same create over HTTP in case the user service is already up. The Kafka event is the durable path.
 
-## Resilience and tracing
+Auth can still issue its own HMAC access token from `POST /api/auth/login` and `POST /api/auth/register`. The gateway accepts either kind of token. Refresh tokens for that local login are stored only as a SHA-256 hash.
 
-Outbound HTTP uses Resilience4j. A 4xx from another Apex service does not open the breaker. Cache misses fall through to the database. Every log line includes `traceId` and `spanId` from Micrometer and Brave. RestClient and the gateway propagate the W3C trace. Zipkin export stays off unless `ZIPKIN_ENABLED=true`.
+## Browse and build
 
-## Memory
+Inventory owns the catalog: categories, products, integer prices, stock, a JSON `specs` document, and an `image_url`. The picture bytes live in MinIO. The product row only stores the URL.
 
-The run scripts default to about 160MB heap, Serial GC, and tiered compilation stopped at level 1. Kafka is capped at 256MB and Redis at 64MB. That is the profile intended for an 8GB Apple Silicon laptop. Set `APEX_JVM_PROFILE=full` on a larger machine.
+`POST /api/catalog/builder/quote` prices the chosen parts and runs the compatibility rules (socket, memory generation, and the other builder checks). The browser uses that quote while the shopper is still building. Category lists are cached for 120 seconds and a single product for 60 seconds, under keys `apex:catalog:…` and `apex:product:…`. Only the cache service talks to Redis. Other services call `http://cache-service`. There is no public `/api/cache` route.
 
-## User flow from the domain
+Adding a part or a whole build writes the cart in the order database. The cart stores the product id and the price shown at the time. Checkout does not trust that price.
 
-The public shop is `https://shop.syamilthoughts.com`. Caddy on the VPS terminates TLS and forwards to the Vite server, which serves the React webapp and proxies `/api` to the gateway. Sign-in redirects to the public Keycloak host `https://shopauth.syamilthoughts.com/realms/apex` (authorization code with PKCE, client `apex-web`). Everything behind the gateway is loopback only.
+## Checkout
 
-```mermaid
-flowchart TD
-    shopper["Shopper browser"] -- "https://shop.syamilthoughts.com (443)" --> caddy["Caddy edge proxy (TLS)"]
-    shopper -- "redirect: https://shopauth.syamilthoughts.com/realms/apex<br/>PKCE, client apex-web" --> keycloak["Keycloak :8180"]
-    caddy --> vite["Vite server :5173<br/>React webapp"]
-    vite -- "/api proxy" --> gw["gateway :8080<br/>JWT check · CORS · lb routes"]
-    gw --> auth["auth :8081"]
-    gw --> user["user :8082"]
-    gw --> inv["inventory :8083"]
-    gw --> order["order :8084"]
-    gw --> pay["payment :8085 · :8185 · :8285 (lb)"]
-    gw --> ship["shipping :8086"]
-    gw --> report["report :8088"]
-    gw -- "/api/platform" --> disc["discovery / Eureka :8761"]
-    auth --> pg[("apex_auth")]
-    user --> pg2[("apex_user")]
-    inv --> pg3[("apex_inventory")]
-    order --> pg4[("apex_order")]
-    pay --> pg5[("apex_payment")]
-    ship --> pg6[("apex_shipping")]
-    report --> pg7[("apex_report")]
-    inv -- "image bytes" --> minio["MinIO :9000"]
-    inv -- "http://cache-service" --> cache["cache :8087"] --> redis[("Redis :6379")]
-    order -- "quote · reserve over Eureka<br/>X-Internal-Token" --> inv
-    auth & pay & ship --> kafka["Kafka :9092 · four topics"]
-    kafka --> user & order & ship & report
-    pay -- "live mode: POST purchase" --> chip["CHIP gate.chip-in.asia"]
-    chip -- "signed callback on 443" --> gw
+Checkout is the order service coordinating the others. It does not update their tables.
+
+```text
+shopper                order                 inventory            user              payment
+  |                      |                       |                  |                  |
+  | POST /checkout       |                       |                  |                  |
+  |--------------------->| quote(lines)          |                  |                  |
+  |                      |---------------------->|                  |                  |
+  |                      | prices + compatible   |                  |                  |
+  |                      |<----------------------|                  |                  |
+  |                      | address snapshot      |                  |                  |
+  |                      |----------------------------------------->|                  |
+  |                      | save order AWAITING_PAYMENT              |                  |
+  |                      | reserve(orderId)      |                  |                  |
+  |                      |---------------------->| hold stock       |                  |
+  |                      | charge(orderId, cents)|                  |                  |
+  |                      |----------------------------------------------------------->|
+  |                      | checkoutUrl           |                  |                  |
+  |<---------------------|                       |                  |                  |
 ```
 
-Postgres runs one database per bounded context; only the cache process talks to Redis; the payment jar is three JVMs behind one gateway route.
+If the reserve or the charge throws, the order service releases the hold and marks the order `CANCELLED`.
 
-## Source and pipeline flow
+The shopper then opens the checkout URL. In demo mode that is `/pay/demo/{paymentId}` on the shop, and confirming it marks the payment paid. In live mode the payment service calls CHIP and waits for `POST /api/payments/chip/callback`. Either way, a paid charge publishes `apex.payment.succeeded` and a failed charge publishes `apex.payment.failed`.
 
-The source lives on GitHub at `syamil24/pc-build-microservices`. The developer loop is `scripts/agent-pipeline.sh`; CI and review run on GitHub-hosted runners; deploys run on the self-hosted `apex-vps` runner installed on the VPS itself, so a deploy builds and restarts the shop in place.
+Three listeners react to a successful payment:
 
-```mermaid
-flowchart TD
-    dev["Developer machine<br/>scripts/agent-pipeline.sh:<br/>mvn test · webapp build + e2e · smoke<br/>push only with APEX_PUSH=true"] -- "git push" --> repo["GitHub repo<br/>syamil24/pc-build-microservices (master)"]
-    repo -- "push / PR" --> ci["ci.yml · GitHub-hosted<br/>Temurin 21 · mvn -B test<br/>node 26 · webapp build + Playwright e2e"]
-    repo -- "pull request" --> review["review.yml · GitHub-hosted<br/>review-rules.mjs + Cursor review agent<br/>comments on the PR"]
-    ci -- "failure on a PR" --> resolve["resolve.yml · GitHub-hosted<br/>Cursor agent edits the PR branch"]
-    ci -- "success on a master push" --> deploy["deploy.yml · workflow_run"]
-    deploy --> runner["self-hosted runner apex-vps<br/>Linux X64 · on the VPS"]
-    runner --> deploysh["scripts/vps/deploy.sh<br/>checkout SHA · mvn package · shop.sh redeploy"]
-    deploysh --> jars["10 fat jars → 11 JVMs<br/>payment ×3 from one jar"]
-    deploysh --> waits["wait gateway + inventory health<br/>smoke-test.sh · Telegram 'Deploy is up'"]
-    monitor["apex-monitor.service<br/>monitor.sh health loop"]
-    chat["apex-chat.service<br/>Telegram chat agent"]
-    chat -- "emergency_fix · heal-push.sh<br/>HEAL_GITHUB_TOKEN" --> heal["GitHub heal/* branch + pull request"]
-    heal -- "merge to master" --> repo
+- Order sets the order to `PAID` and tells inventory to confirm the reservation, which takes the units out of stock.
+- Shipping creates a shipment and a tracking number.
+- Report reads the order over HTTP (`/api/orders/internal/{id}`) and writes one sales-fact row per line into `apex_report`. That is how the admin sales screen and the Jasper PDF get their numbers without reading `apex_order`.
+
+A failed payment sets the order to `PAYMENT_FAILED` and releases the hold.
+
+The courier is a timer inside shipping. Every 15 seconds it moves open shipments one step: `CREATED`, `PICKED`, `PACKED`, `SHIPPED`, `IN_TRANSIT`, `OUT_FOR_DELIVERY`, `DELIVERED`. Each step publishes `apex.shipping.updated`. When the status is `DELIVERED`, the order service sets the order to `FULFILLED`.
+
+## Kafka
+
+One broker, KRaft, `localhost:9092`. Topics are created on first use. The key is the user id or the order id. The body is JSON with `eventId`, `type`, `occurredAt`, `traceId`, and `payload`.
+
+| Topic | Published by | Consumed by |
+|---|---|---|
+| `apex.user.registered` | auth | user |
+| `apex.payment.succeeded` | payment | order, shipping, report |
+| `apex.payment.failed` | payment | order |
+| `apex.shipping.updated` | shipping | order |
+
+There is no dead-letter topic. A listener logs the failure and the message stays at the committed offset the listener reached. `scripts/monitor-kafka.ps1` (and the shell twin) prints topics, partitions, offsets, consumer lag, partition size, and the latest events. It calls Kafka with `java -cp libs*` because the Windows `kafka-*.bat` tools exceed the command-line length.
+
+## Auth boundary
+
+| Caller | Credential |
+|---|---|
+| Browser | Bearer access token. The gateway rejects a browser-supplied `X-Internal-Token`. |
+| Service to service | `X-Internal-Token` from `INTERNAL_SERVICE_TOKEN`, plus the Eureka address. |
+| Admin screens | Bearer token whose role is `ADMIN`. |
+
+`/api/orders/internal/**`, `/api/users/internal/**`, and `/api/inventory/reservations/**` are for services, not for the shop UI.
+
+## Logs and traces
+
+One shop request has one trace id from the gateway through every service that request touches. Each step has its own span id. Log lines are:
+
+```text
+2026-10-18 14:11:21.100 INFO [trace=6ad43617…] [span=aad68f92…] c.a.web.trace.AccessLogFilter - …
 ```
 
-Also built from the same source: the React webapp (`webapp`), the shared jars `apex-common` and `apex-web`, the chat agent venv (`scripts/vps/chat-agent.sh` installs it at service start), and the infra processes started by `run-all.sh` — Postgres via `deploy/docker-compose.yml`, plus Redis, Kafka, MinIO, and Keycloak as local binaries.
+The gateway writes an arrival line when the request comes in, then the usual result line. Each service writes one result line naming the user, role, action, method, path, status, and time. Startup lines have an empty trace because no request is in progress.
 
-## Chat agent architecture
+Today's file is `logs/<service>.log`. Previous days move to `logs/archive` and are kept for 90 days. Payment instances log as `payment-1`, `payment-2`, and `payment-3`. Redis, MinIO, Keycloak, the shop, and Kafka's own text log are tailed by the run scripts into the same folder. Zipkin export stays off unless `ZIPKIN_ENABLED=true`.
 
-The agent is the Python package `scripts/vps/chat_agent`, run by `apex-chat.service` from its own venv. That venv installs LangChain, LangGraph, `langgraph-checkpoint-sqlite`, and the three chat-model adapters. `main.py` long-polls Telegram with the standard library (`urllib`) and, on a separate thread, owns an open incident for at most four rounds. Each round is one LangChain `create_agent` tool loop. `TrimHistory`, a LangChain middleware, keeps the system text plus the latest 40 messages so a provider never sees an unpaired tool turn. The model id is `CHAT_MODEL`, loaded through `langchain-google-genai`, `langchain-openai`, or `langchain-anthropic`. LangGraph's `SqliteSaver` writes the thread to `~/.apex-heal/chat-checkpoints.sqlite`, keyed by the Telegram chat id.
+`scripts/monitor-redis.ps1` prints server, memory, and the first 100 keys with their values.
 
-The loop stops when the original signal is clear, when a privileged command is waiting for yes or no, or when the fourth round is still failing. Round 1 replays a matching skill before the model is called. A skill is stored only after the signal is clear, and only for a shop-jar restart, stop, or heap change. Entries without `verified` and `service` are not replayed.
+## What stays local to a service
 
-Six tools sit on that agent. `observe_host` and `observe_service` read the machine and one shop service immediately. `operate_service` restarts, stops, resizes, reads logs, or smoke-tests a shop jar immediately. A config write uses `ruamel.yaml` on `application.yml`, then packages and restarts, but only after yes. A rollback, a Java edit, and a stop or restart of postgres, kafka, keycloak, or redis also wait. `guard.py` classifies `run_command` as allow, approve, or refuse. Catastrophic commands stay refused even after a yes. `read_file` reads one repository file, or one pinned note under `~/.apex-heal/imported`. `emergency_fix` always waits for yes. After yes, `emergency-edit.mjs` calls `@cursor/sdk` (`Agent.prompt`, model `composer-2.5`) and `heal-push.sh` opens the pull request. The jars are packaged and restarted only when the owner asked to apply.
-
-```mermaid
-flowchart TD
-    owner["Owner on Telegram"]
-    subgraph monitor["apex-monitor.service · monitor.sh"]
-        loop["every 15s: /proc pressure · port health · log grep"]
-        loop --> incident["open.json<br/>open · running · awaiting_approval · escalated<br/>10-minute cooldown"]
-    end
-    subgraph harness["apex-chat.service · chat_agent venv"]
-        poll["main.py<br/>urllib getUpdates long poll<br/>heal loop, 4 rounds"]
-        agent["LangChain create_agent<br/>one tool loop per round<br/>TrimHistory middleware, 40 messages"]
-        model["CHAT_MODEL<br/>langchain-google-genai<br/>langchain-openai · langchain-anthropic"]
-        saver["langgraph SqliteSaver<br/>chat-checkpoints.sqlite<br/>thread id = chat id"]
-        poll --> agent
-        agent --> model
-        agent --> saver
-    end
-    subgraph tools["Six tools"]
-        obs["observe_host · observe_service<br/>stdlib, runs now"]
-        ops["operate_service<br/>shop jars now<br/>ruamel.yaml config after yes"]
-        shell["run_command · read_file<br/>guard.py allow, approve, or refuse"]
-        fix["emergency_fix<br/>@cursor/sdk composer-2.5<br/>then heal-push.sh"]
-    end
-    gates["allow runs now<br/>approve writes pending-approval.json<br/>refuse stays refused"]
-    agent --> obs & ops & shell & fix
-    ops & shell & fix --> gates
-    gates --> pending["pending-approval.json<br/>owner replies yes or no"]
-    pending --> owner
-    incident --> poll
-    poll --> verify["re-check the original signal"]
-    verify --> skills["skills.json<br/>replay a verified shop-jar fix on round 1"]
-    agent --> owner
-```
-
-The same `@cursor/sdk` agent also runs in GitHub Actions for PR review and PR repair, so there are two Cursor code paths: the cloud one on pull requests and this VPS one for an approved Java edit.
+- Money is integer cents. Nothing in the pricing path uses floating point.
+- Secrets (`JWT_SECRET`, `INTERNAL_SERVICE_TOKEN`, database password, CHIP keys, Keycloak admin password) come from `.env`. They are not written into source.
+- Outbound HTTP goes through `ProtectedCall`.
+- A new table is a Flyway `V{n}__name.sql` in the service that owns it.
