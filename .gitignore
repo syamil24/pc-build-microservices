@@ -4,6 +4,9 @@ dist/
 .env
 logs/
 scripts/images/out/
+scripts/images/raw/
+scripts/images/photos/
+scripts/images/fetch-plan.json
 scripts/perf/data/
 scripts/images/image-urls.sql
 scripts/images/image-urls-house.sql

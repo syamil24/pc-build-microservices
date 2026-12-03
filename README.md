@@ -148,6 +148,12 @@ Windows:
 powershell -ExecutionPolicy Bypass -File scripts\pump-images.ps1
 ```
 
+The JPEG files are not in git. `scripts/push-images.ps1` and `scripts/push-images.sh` copy `scripts/images/photos` to the VPS checkout and run the pump there. Set `VPS_SSH_HOST`, `VPS_SSH_USER`, and `VPS_APP_DIR` in `.env`. SSH uses `VPS_SSH_KEY`, or `~/.ssh/id_rsa` when that is empty, and does not ask for a password. On the VPS, `MINIO_PUBLIC_URL` is the address written onto each product, so it has to be a URL a shopper's browser can open.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\push-images.ps1
+```
+
 ## 7. Load demo orders and sales
 
 Sales reports read `apex_report`, which is the report service's own database. The sales pump also writes matching fulfilled orders for the demo customer in `apex_order`. It covers May through October 2026 and every catalog category. Running it again updates the same rows.

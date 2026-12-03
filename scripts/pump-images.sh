@@ -87,6 +87,9 @@ else
   log "MinIO is already up"
 fi
 
+log "Normalizing downloaded photos"
+node scripts/images/normalize.js
+
 log "Drawing catalog images"
 node scripts/images/emit-images.js
 node scripts/images/emit-house-images.js
@@ -95,7 +98,12 @@ log "Uploading to ${api}/${MINIO_BUCKET}"
 "${MINIO_HOME}/mc" alias set apex "${api}" "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}" >/dev/null
 "${MINIO_HOME}/mc" mb --ignore-existing "apex/${MINIO_BUCKET}" >/dev/null
 "${MINIO_HOME}/mc" anonymous set download "apex/${MINIO_BUCKET}" >/dev/null
-"${MINIO_HOME}/mc" cp --recursive --attr "Content-Type=image/svg+xml" scripts/images/out/ "apex/${MINIO_BUCKET}/"
+if compgen -G "scripts/images/photos/*.jpg" > /dev/null; then
+  "${MINIO_HOME}/mc" cp --recursive --attr "Content-Type=image/jpeg" scripts/images/photos/ "apex/${MINIO_BUCKET}/"
+fi
+if compgen -G "scripts/images/out/*.svg" > /dev/null; then
+  "${MINIO_HOME}/mc" cp --recursive --attr "Content-Type=image/svg+xml" scripts/images/out/ "apex/${MINIO_BUCKET}/"
+fi
 
 export PGPASSWORD="${DB_PASSWORD}"
 log "Saving image URLs on apex_inventory"

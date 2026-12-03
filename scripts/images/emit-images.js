@@ -184,9 +184,16 @@ function caption(item) {
 
 const publicBase = (process.env.MINIO_PUBLIC_URL || "http://127.0.0.1:9000").replace(/\/$/, "");
 const bucket = process.env.MINIO_BUCKET || "catalog";
+const photosDir = path.join(__dirname, "photos");
 const updates = [];
 
 for (const item of items) {
+  const svgPath = path.join(outDir, item.sku + ".svg");
+  if (fs.existsSync(path.join(photosDir, item.sku + ".jpg"))) {
+    fs.rmSync(svgPath, { force: true });
+    updates.push("UPDATE products SET image_url = " + sql(publicBase + "/" + bucket + "/" + item.sku + ".jpg?v=3") + " WHERE sku = " + sql(item.sku) + ";");
+    continue;
+  }
   const hue = item.hue;
   const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900">
@@ -202,8 +209,8 @@ for (const item of items) {
   <text x="48" y="862" fill="#d6ff3f" font-family="Segoe UI, sans-serif" font-size="24">${esc(caption(item))}</text>
 </svg>
 `;
-  fs.writeFileSync(path.join(outDir, item.sku + ".svg"), svg);
-  updates.push("UPDATE products SET image_url = " + sql(publicBase + "/" + bucket + "/" + item.sku + ".svg?v=2") + " WHERE sku = " + sql(item.sku) + ";");
+  fs.writeFileSync(svgPath, svg);
+  updates.push("UPDATE products SET image_url = " + sql(publicBase + "/" + bucket + "/" + item.sku + ".svg?v=3") + " WHERE sku = " + sql(item.sku) + ";");
 }
 
 fs.writeFileSync(path.join(__dirname, "image-urls.sql"), ["BEGIN;", ...updates, "COMMIT;", ""].join("\n"));

@@ -70,6 +70,10 @@ try {
     Write-Log "MinIO is already up"
   }
 
+  Write-Log "Normalizing downloaded photos"
+  node scripts\images\normalize.js 2>&1 | ForEach-Object { Write-Log $_ }
+  if ($LASTEXITCODE -ne 0) { throw "normalize.js failed" }
+
   Write-Log "Drawing catalog images"
   node scripts\images\emit-images.js 2>&1 | ForEach-Object { Write-Log $_ }
   if ($LASTEXITCODE -ne 0) { throw "emit-images.js failed" }
@@ -84,8 +88,16 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "mc mb failed" }
   & $mc anonymous set download "apex/$($env:MINIO_BUCKET)" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "mc anonymous failed" }
-  & $mc cp --recursive --attr "Content-Type=image/svg+xml" "scripts\images\out\" "apex/$($env:MINIO_BUCKET)/"
-  if ($LASTEXITCODE -ne 0) { throw "mc cp failed" }
+  $photos = @(Get-ChildItem "scripts\images\photos\*.jpg" -ErrorAction SilentlyContinue)
+  if ($photos.Count -gt 0) {
+    & $mc cp --recursive --attr "Content-Type=image/jpeg" "scripts\images\photos\" "apex/$($env:MINIO_BUCKET)/"
+    if ($LASTEXITCODE -ne 0) { throw "mc cp failed for photos" }
+  }
+  $svgs = @(Get-ChildItem "scripts\images\out\*.svg" -ErrorAction SilentlyContinue)
+  if ($svgs.Count -gt 0) {
+    & $mc cp --recursive --attr "Content-Type=image/svg+xml" "scripts\images\out\" "apex/$($env:MINIO_BUCKET)/"
+    if ($LASTEXITCODE -ne 0) { throw "mc cp failed" }
+  }
 
   $psql = $null
   $cmd = Get-Command psql -ErrorAction SilentlyContinue
