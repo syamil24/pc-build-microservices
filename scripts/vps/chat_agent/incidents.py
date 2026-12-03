@@ -98,15 +98,6 @@ def service_for_signal(signal):
     return parse_signal(signal).get("service")
 
 
-def next_turn(user_texts, should_heal):
-    """Owner messages are answered before another heal round starts."""
-    if user_texts:
-        return "chat"
-    if should_heal:
-        return "heal"
-    return "poll"
-
-
 def next_step(cleared, pending, round_index):
     """What the heal loop does after one round. Tests call this, not the model."""
     if cleared:

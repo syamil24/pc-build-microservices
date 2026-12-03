@@ -1,4 +1,4 @@
-from incidents import incident_is_new, incident_prompt, next_step, next_turn, should_start_heal, skill_key
+from incidents import incident_is_new, incident_prompt, next_step, should_start_heal, skill_key
 from observe import log_exception_active
 
 
@@ -24,12 +24,6 @@ def test_only_an_open_or_running_incident_starts():
     assert should_start_heal({"id": "1", "status": "running"})
     assert not should_start_heal({"id": "1", "status": "awaiting_approval"})
     assert not should_start_heal({"id": "1", "status": "escalated"})
-
-
-def test_owner_chat_comes_before_another_heal_round():
-    assert next_turn(["is the disk full?"], True) == "chat"
-    assert next_turn([], True) == "heal"
-    assert next_turn([], False) == "poll"
 
 
 def test_loop_pauses_clears_and_escalates():
