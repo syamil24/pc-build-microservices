@@ -20,8 +20,7 @@ jobs:
       - name: Make the scripts executable
         run: |
           git config core.fileMode false
-          find scripts -type d -exec chmod 755 {} +
-          find scripts -type f -exec chmod 744 {} +
+          git ls-files -z scripts | xargs -0 chmod 744
       - name: Build and smoke-test
         env:
           APEX_DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
