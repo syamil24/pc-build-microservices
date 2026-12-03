@@ -1,9 +1,12 @@
-"""Long-poll Telegram and heal an open incident until its signal clears."""
+"""Long-poll Telegram and heal an open incident until its signal clears.
+
+Owner messages are answered before the next heal round. A heal runs one round
+and then polls again, so a chat is not dropped while an incident is open.
+"""
 
 import json
 import os
 import sys
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -12,7 +15,7 @@ from .actions import HEAL_ACTIONS, execute_pending, heal_dir, operate_service, r
 from .approval import approval_decision, clear_pending, describe, read_pending
 from .catalog import architecture_brief
 from .graph import answer, build_agent
-from .incidents import MAX_ROUNDS, incident_prompt, next_step, service_for_signal, should_start_heal
+from .incidents import MAX_ROUNDS, incident_prompt, next_step, next_turn, service_for_signal, should_start_heal
 from .observe import signal_is_clear
 from .skills import forget_skill, matching_skill, record_skill, should_record_skill
 
@@ -154,44 +157,52 @@ def _escalate(chat_id, incident):
     send(chat_id, f"Incident {incident.get('id')} is still failing after {MAX_ROUNDS} rounds.")
 
 
-def resolve_incident(agent, chat_id, incident, previous=None):
+def _resume_later(incident, note):
+    incident["status"] = "running"
+    incident["note"] = note
+    save_incident(incident)
+
+
+def heal_one_round(agent, chat_id, incident):
+    """Run at most one heal round, then return so the poll can read a new chat."""
     if _signal_clear(incident):
         _finish_clear(chat_id, incident)
         return
-    incident["status"] = "running"
-    incident.setdefault("actions", [])
-    save_incident(incident)
     start = int(incident.get("round") or 0) + 1
     if start > MAX_ROUNDS:
         _escalate(chat_id, incident)
         return
-    for round_index in range(start, MAX_ROUNDS + 1):
-        if read_pending(heal_dir()):
-            incident["status"] = "awaiting_approval"
-            incident["round"] = round_index - 1
-            save_incident(incident)
-            send(chat_id, describe(read_pending(heal_dir())))
-            return
-        reply, cleared, actions = _one_round(agent, chat_id, incident, previous, round_index)
-        if reply:
-            send(chat_id, reply)
-        incident.setdefault("actions", []).extend(actions)
-        incident["round"] = round_index
+    if read_pending(heal_dir()):
+        incident["status"] = "awaiting_approval"
         save_incident(incident)
-        step = next_step(cleared, read_pending(heal_dir()) is not None, round_index)
-        if step == "clear":
-            _finish_clear(chat_id, incident)
-            return
-        if step == "awaiting_approval":
-            incident["status"] = "awaiting_approval"
-            save_incident(incident)
-            send(chat_id, describe(read_pending(heal_dir())))
-            return
-        if step == "escalated":
-            _escalate(chat_id, incident)
-            return
-        previous = f"Signal still failing: {incident.get('signal')}"
-    _escalate(chat_id, incident)
+        send(chat_id, describe(read_pending(heal_dir())))
+        return
+    if not incident.get("announced"):
+        send(chat_id, f"Incident {incident.get('id')}. Looking.")
+        incident["announced"] = True
+    previous = incident.pop("note", None)
+    incident["status"] = "running"
+    incident.setdefault("actions", [])
+    save_incident(incident)
+    reply, cleared, actions = _one_round(agent, chat_id, incident, previous, start)
+    if reply:
+        send(chat_id, reply)
+    incident.setdefault("actions", []).extend(actions)
+    incident["round"] = start
+    incident["note"] = f"Signal still failing: {incident.get('signal')}"
+    save_incident(incident)
+    step = next_step(cleared, read_pending(heal_dir()) is not None, start)
+    if step == "clear":
+        _finish_clear(chat_id, incident)
+        return
+    if step == "awaiting_approval":
+        incident["status"] = "awaiting_approval"
+        incident.pop("note", None)
+        save_incident(incident)
+        send(chat_id, describe(read_pending(heal_dir())))
+        return
+    if step == "escalated":
+        _escalate(chat_id, incident)
 
 
 def handle_text(agent, chat_id, text):
@@ -206,7 +217,7 @@ def handle_text(agent, chat_id, text):
         clear_pending(heal_dir())
         if waiting:
             send(chat_id, "Leaving that command unrun.")
-            resolve_incident(agent, chat_id, incident, previous="The owner refused the pending command.")
+            _resume_later(incident, "The owner refused the pending command.")
         else:
             send(chat_id, answer(agent, chat_id, "The owner refused the pending command. Do not run it."))
         return
@@ -215,12 +226,12 @@ def handle_text(agent, chat_id, text):
         clear_pending(heal_dir())
         send(chat_id, output)
         if waiting:
-            resolve_incident(agent, chat_id, incident, previous=f"Approved command finished:\n{output}")
+            _resume_later(incident, f"Approved command finished:\n{output}")
         else:
             send(chat_id, answer(agent, chat_id, f"The owner approved the command. Result:\n{output}"))
         return
     if waiting:
-        resolve_incident(agent, chat_id, incident, previous="Continuing the incident.")
+        _resume_later(incident, "Continuing the incident.")
         return
     send(chat_id, "Looking.")
     send(chat_id, answer(agent, chat_id, text))
@@ -229,53 +240,45 @@ def handle_text(agent, chat_id, text):
         send(chat_id, describe(proposal))
 
 
+def _user_texts(updates, chat_id):
+    texts = []
+    for update in updates:
+        message = update.get("message") or {}
+        if str(message.get("chat", {}).get("id")) != chat_id:
+            continue
+        text = message.get("text") or ""
+        if text:
+            texts.append(text)
+    return texts
+
+
 def main():
     chat_id = _chat_id()
     agent = build_agent()
-    lock = threading.Lock()
     offset = read_offset()
     while True:
         incident = read_incident()
-        if incident and should_start_heal(incident) and lock.acquire(blocking=False):
-
-            def resolve():
-                try:
-                    current = read_incident()
-                    if not current or not should_start_heal(current):
-                        return
-                    send(chat_id, f"Incident {current.get('id')}. Looking.")
-                    resolve_incident(agent, chat_id, current)
-                except Exception as exc:
-                    send(chat_id, f"Incident failed. {exc}")
-                finally:
-                    lock.release()
-
-            threading.Thread(target=resolve, daemon=True).start()
+        healing = bool(incident and should_start_heal(incident))
         try:
-            body = _api("getUpdates", {"timeout": 25, "offset": offset})
+            body = _api("getUpdates", {"timeout": 1 if healing else 25, "offset": offset})
         except Exception as exc:
             sys.stderr.write(f"telegram poll failed: {exc}\n")
             time.sleep(5)
             continue
-        for update in body.get("result") or []:
-            offset = update["update_id"] + 1
+        updates = body.get("result") or []
+        if updates:
+            offset = updates[-1]["update_id"] + 1
             write_offset(offset)
-            message = update.get("message") or {}
-            if str(message.get("chat", {}).get("id")) != chat_id:
+        texts = _user_texts(updates, chat_id)
+        turn = next_turn(texts, healing)
+        try:
+            if turn == "chat":
+                for text in texts:
+                    handle_text(agent, chat_id, text)
                 continue
-            text = message.get("text") or ""
-            if not text:
-                continue
-            if not lock.acquire(blocking=False):
-                send(chat_id, "Still on the last one.")
-                continue
-
-            def work(user_text=text):
-                try:
-                    handle_text(agent, chat_id, user_text)
-                except Exception as exc:
-                    send(chat_id, f"That run failed. {exc}")
-                finally:
-                    lock.release()
-
-            threading.Thread(target=work, daemon=True).start()
+            if turn == "heal":
+                current = read_incident()
+                if current and should_start_heal(current):
+                    heal_one_round(agent, chat_id, current)
+        except Exception as exc:
+            send(chat_id, f"That run failed. {exc}")
