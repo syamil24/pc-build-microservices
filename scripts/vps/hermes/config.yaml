@@ -1,0 +1,21 @@
+# Keys Apex Build sets in ~/.hermes/config.yaml. Merge them into the file
+# `hermes setup` wrote; it also holds the model and Telegram settings.
+# Restart the gateway after changing this file.
+
+terminal:
+  backend: local
+  cwd: /opt/actions-runner/_work/pc-build-microservices/pc-build-microservices
+
+skills:
+  auto_load:
+    - apex-ops
+
+approvals:
+  mode: smart
+  deny:
+    - "rm -rf /*"
+    - "*curl*|*sh*"
+    - "git push --force*"
+    - "sudo *"
+    - "shutdown*"
+    - "reboot*"

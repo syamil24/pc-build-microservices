@@ -152,6 +152,79 @@ Today's file is `logs/<service>.log`. Previous days move to `logs/archive` and a
 
 `scripts/monitor-redis.ps1` prints server, memory, and the first 100 keys with their values.
 
+## Deploy
+
+A push to `master` runs `ci.yml` on GitHub-hosted runners. When it passes, `deploy.yml` runs on the self-hosted `apex-vps` runner, on the VPS itself. It sets the tracked files under `scripts` to mode 744 (with `core.fileMode false`, so git does not see the change), then runs `scripts/vps/deploy.sh`. That script writes `~/.apex-heal/deploying`, packages the jars, runs `shop.sh redeploy`, waits for the gateway and inventory, runs the smoke test, and removes the marker on exit. Pull requests also get `review.yml` (architecture rules plus a Cursor review comment) and, when CI fails, `resolve.yml` (a Cursor agent that edits the branch).
+
+## Operations on the VPS
+
+Two systemd services run as `github-runner` and share `~/.apex-heal`. `apex-monitor` finds problems and never changes anything. `apex-chat` talks to the owner on Telegram and fixes problems.
+
+```text
+apex-monitor (python3 -m chat_agent.monitor, every 15 s)
+    host · disk · infra · 12 JVMs · Eureka · Kafka lag · new log lines
+    |
+    |  signal kind:subject:detail, 10-minute cooldown
+    v
+~/.apex-heal/queue.json  -->  open.json (one incident at a time)
+                                  |
+                                  v
+apex-chat (Telegram)
+    1. headline: what broke
+    2. skills.json has this exact signal?  replay restart or heap, check health
+    3. otherwise LangChain create_agent with seven tools  ----->  LangSmith traces
+    4. close open.json, monitor opens the next one
+```
+
+### The monitor
+
+`monitor.sh` starts `python3 -m chat_agent.monitor`. It uses only the standard library, so it runs on the host Python without the chat venv. Every 15 seconds it checks:
+
+- the host: memory under 10% available or CPU over 90%, four checks in a row
+- disk space and inodes over 90% on `/` and the repository
+- Postgres, Redis, Kafka, Keycloak, MinIO, and the webapp
+- `/actuator/health` on all 12 JVMs, including payment-2 and payment-3
+- that every healthy service is registered in Eureka, for 45 seconds
+- Kafka consumer lag every 5 minutes: a group over 1,000 messages behind that is not shrinking
+- error lines written since the last check, named by exception class
+
+Every finding has a stable signal, such as `health:payment-2:000`, `infra:redis:down`, or `log:order-service:NullPointerException`. When Postgres is down, the health and log signals it causes are not opened separately. When five or more services fail together, one `health:shop:down` incident is opened. While the deploy marker is fresh, only the host and disk are checked.
+
+Findings go into `queue.json`. The open incident is never overwritten. When `open.json` is gone, the monitor opens the next queued finding that still applies. It sends its own Telegram message when an incident has waited 5 minutes unclaimed, or when `chat.heartbeat` has been silent for 3 minutes. It drops an incident that was claimed but left open for 30 minutes, and writes `monitor.heartbeat` every cycle. Once a day it downloads the pinned skill files listed in `scripts/vps/skill-sources.txt` and refuses any body whose hash changed.
+
+`APEX_MONITOR_SKIP`, `APEX_DISK_PERCENT`, `APEX_KAFKA_LAG`, and `APEX_LAG_EVERY` in `.env` tune it.
+
+### The chat agent
+
+`apex-chat` runs `scripts/vps/chat_agent` from its own venv. `main.py` long-polls Telegram, writes `chat.heartbeat`, and alerts when `monitor.heartbeat` goes stale. For an incident it sends a headline naming what broke. Then it looks in `skills.json` for the exact signal. A saved restart or heap change is replayed without the model and health is checked. A replay that does not bring health back is marked so it is not replayed again, and the model takes over.
+
+The model loop is LangChain `create_agent` running on LangGraph. `CHAT_MODEL` picks the provider (`langchain-google-genai`, `langchain-openai`, or `langchain-anthropic`). `TrimHistory` middleware sends the system text plus the latest 40 repaired messages. LangGraph's `SqliteSaver` keeps each Telegram chat in `~/.apex-heal/chat-checkpoints.sqlite`.
+
+| Tool | Does |
+|---|---|
+| `observe_host`, `observe_service` | Read the machine and one service: health, heap, RSS, recent errors, saved fixes |
+| `operate_service` | Restart, stop, heap, logs, smoke test, rollback, or one `application.yml` key |
+| `run_command` | One bash line in the repository. Read-only commands run; changes need the owner's own ask; catastrophic commands never run |
+| `read_file` | One file inside the repository |
+| `emergency_fix` | Java edit through `@cursor/sdk`, then `heal-push.sh` opens a `heal/*` pull request |
+| `recall_fix` | Lists the fixes in `skills.json` |
+
+A fix is saved to `skills.json` when `operate_service` brings health back while an incident is open. There is one entry per signal.
+
+LangSmith tracing needs no code. Setting `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and `LANGSMITH_PROJECT` in `.env` makes LangChain send every model call, tool call, and result to `smith.langchain.com`. A replayed fix does not call the model, so it does not appear there.
+
+### Hermes Agent for comparison
+
+For the build-versus-buy demo, Hermes Agent can replace `apex-chat` on the same bot token. Only one of them may poll Telegram at a time, because Telegram answers a second poller with `409 Conflict`. The monitor, `shop.sh`, and this repository stay the same. Hermes runs as `github-runner`. Its setup is kept in `scripts/vps/hermes`, laid out like `~/.hermes`, and copied to the VPS by hand. [`scripts/vps/hermes/SETUP.md`](scripts/vps/hermes/SETUP.md) covers installation through running it as a service:
+
+| File on the VPS | Role |
+|---|---|
+| `~/.hermes/config.yaml` | Model, `terminal.cwd` set to this repository, `skills.auto_load: [apex-ops]`, `approvals.mode: smart` plus `deny` rules |
+| `~/.hermes/skills/apex-ops/SKILL.md` | Ports, health checks, the `shop.sh` commands, and the rules the system prompt gives `apex-chat` |
+| `~/.hermes/scripts/apex_incident.py` | Gate for a 1-minute cron job. It claims `open.json`, writes `chat.heartbeat`, and wakes the agent only for a new incident |
+
+The difference is where the rules live. `apex-chat` enforces its limits and replays its fixes in code. Hermes relies on a second model to judge commands, on `deny` patterns, and on skills the model writes and chooses to follow.
+
 ## What stays local to a service
 
 - Money is integer cents. Nothing in the pricing path uses floating point.
